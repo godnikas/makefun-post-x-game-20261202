@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Bubble Pop Frenzy — a tiny game built from one prompt</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #0b1030; }
+  body { font-family: "Segoe UI", system-ui, -apple-system, sans-serif; }
+  #game { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: crosshair; }
+  .overlay {
+    position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; text-align: center;
+    color: #fff; background: rgba(8, 12, 44, 0.55); z-index: 5;
+    padding: 24px; user-select: none;
+  }
+  .overlay h1 {
+    font-size: clamp(42px, 9vw, 84px); font-weight: 900; letter-spacing: -1px;
+    background: linear-gradient(90deg, #7dd3fc, #f0abfc, #fde68a);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+    text-shadow: 0 0 42px rgba(125, 211, 252, 0.25);
+  }
+  .overlay p { font-size: clamp(17px, 3.4vw, 26px); opacity: 0.92; margin-top: 14px; line-height: 1.5; }
+  .overlay .big { font-size: clamp(22px, 4.5vw, 34px); font-weight: 800; margin-top: 18px; }
+  .overlay button {
+    margin-top: 30px; font-size: clamp(20px, 4vw, 28px); font-weight: 800;
+    padding: 16px 42px; border: none; border-radius: 999px; cursor: pointer;
+    color: #1a1033; background: linear-gradient(90deg, #7dd3fc, #f0abfc);
+    box-shadow: 0 8px 30px rgba(240, 171, 252, 0.45);
+  }
+  .overlay button:hover { transform: scale(1.05); }
+  .overlay button:active { transform: scale(0.97); }
+  .overlay .hint { font-size: clamp(14px, 2.8vw, 19px); opacity: 0.7; margin-top: 22px; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div class="overlay" id="startScreen">
+  <h1>BUBBLE POP<br>FRENZY</h1>
+  <p>Pop the bubbles before they float away.<br>
+  Gold bubbles are worth 5. Spiky ones cost a life — don't touch!</p>
+  <p class="big">30 seconds &middot; 3 lives &middot; combos multiply your score</p>
+  <button id="startBtn">▶&nbsp; PLAY</button>
+  <p class="hint">Click or tap the bubbles to pop them. Built from one prompt by an AI agent.</p>
+</div>
+
+<div class="overlay hidden" id="endScreen">
+  <h1 id="endTitle">TIME'S UP!</h1>
+  <p class="big" id="finalScore">Score: 0</p>
+  <p id="bestLine">Best: 0</p>
+  <button id="againBtn">↻&nbsp; PLAY AGAIN</button>
+  <p class="hint">Made for make.fun — one prompt, one agent, one game.</p>
+</div>
+
+<script>
+"use strict";
+/* Bubble Pop Frenzy — a tiny browser game written from one prompt:
+   "Build me a tiny browser game: pop the bubbles before they float away —
+    30 seconds, combos, high score." */
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+const GAME_SECONDS = 30;
+const START_LIVES = 3;
+
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  canvas.style.width = W + "px";
+  canvas.style.height = H + "px";
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener("resize", resize);
+resize();
+
+// ---- audio: tiny pop blip, no assets ----
+let audioCtx = null;
+function blip(freq, dur) {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = "sine"; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.12, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (e) { /* audio is a garnish, never a blocker */ }
+}
+
+// ---- game state ----
+const state = {
+  mode: "menu",          // menu | playing | over
+  score: 0,
+  best: +(localStorage.getItem("bpf-best") || 0),
+  combo: 0,
+  comboMult: 1,
+  lives: START_LIVES,
+  timeLeft: GAME_SECONDS,
+  elapsed: 0,
+  spawnTimer: 0,
+  bubbles: [],
+  particles: [],
+  floats: [],            // floating "+5" score texts
+  shake: 0,
+};
+
+const PALETTE = [
+  { fill: "rgba(125,211,252,0.85)", edge: "#bae6fd", glow: "#38bdf8" },
+  { fill: "rgba(240,171,252,0.85)", edge: "#f5d0fe", glow: "#e879f9" },
+  { fill: "rgba(134,239,172,0.85)", edge: "#bbf7d0", glow: "#4ade80" },
+  { fill: "rgba(253,230,138,0.85)", edge: "#fef08a", glow: "#facc15" },
+  { fill: "rgba(196,181,253,0.85)", edge: "#ddd6fe", glow: "#a78bfa" },
+];
+const GOLD = { fill: "rgba(250,204,21,0.95)", edge: "#fef08a", glow: "#f59e0b" };
+const DOOM = { fill: "rgba(76,29,149,0.92)", edge: "#c084fc", glow: "#a855f7" };
+
+function spawnBubble() {
+  const r = 26 + Math.random() * 34;
+  const roll = Math.random();
+  const kind = roll < 0.10 ? "gold" : roll < 0.24 ? "doom" : "normal";
+  const speedUp = 1 + state.elapsed / 18; // the game speeds up as it goes
+  state.bubbles.push({
+    x: r + Math.random() * (W - 2 * r),
+    y: H + r + 10,
+    r,
+    vy: (150 + Math.random() * 130) * speedUp,
+    wobble: Math.random() * Math.PI * 2,
+    wobbleSpeed: 1.2 + Math.random() * 1.6,
+    wobbleAmp: 12 + Math.random() * 26,
+    kind,
+    color: kind === "gold" ? GOLD : kind === "doom" ? DOOM : PALETTE[(Math.random() * PALETTE.length) | 0],
+    born: performance.now(),
+  });
+}
+
+function burst(b) {
+  for (let i = 0; i < 16; i++) {
+    const a = (Math.PI * 2 * i) / 16 + Math.random() * 0.4;
+    const sp = 90 + Math.random() * 190;
+    state.particles.push({
+      x: b.x, y: b.y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+      life: 0.45 + Math.random() * 0.25, max: 0.7,
+      r: 2 + Math.random() * 5, color: b.color.glow,
+    });
+  }
+}
+
+function popBubble(b, idx) {
+  state.bubbles.splice(idx, 1);
+  burst(b);
+  if (b.kind === "doom") {
+    state.lives -= 1;
+    state.combo = 0; state.comboMult = 1;
+    state.shake = 14;
+    state.floats.push({ x: b.x, y: b.y, text: "OUCH! -1 ♥", color: "#f87171", life: 1 });
+    blip(110, 0.25);
+    if (state.lives <= 0) endGame("POPPED A DOOM BUBBLE!");
+    return;
+  }
+  state.combo += 1;
+  state.comboMult = Math.min(1 + Math.floor(state.combo / 4), 5);
+  const pts = (b.kind === "gold" ? 5 : 1) * state.comboMult;
+  state.score += pts;
+  state.floats.push({
+    x: b.x, y: b.y,
+    text: "+" + pts + (state.comboMult > 1 ? "  ×" + state.comboMult : ""),
+    color: b.kind === "gold" ? "#fde047" : "#ffffff", life: 1,
+  });
+  blip(b.kind === "gold" ? 880 : 520 + Math.min(state.combo * 24, 320), 0.12);
+}
+
+function missBubble(b, idx) {
+  state.bubbles.splice(idx, 1);
+  if (b.kind === "doom") return; // letting a doom bubble escape is good
+  state.lives -= 1;
+  state.combo = 0; state.comboMult = 1;
+  state.shake = 10;
+  state.floats.push({ x: b.x, y: 70, text: "ESCAPED! -1 ♥", color: "#f87171", life: 1 });
+  blip(180, 0.2);
+  if (state.lives <= 0) endGame("OUT OF LIVES!");
+}
+
+function startGame() {
+  state.mode = "playing";
+  state.score = 0; state.combo = 0; state.comboMult = 1;
+  state.lives = START_LIVES; state.timeLeft = GAME_SECONDS; state.elapsed = 0;
+  state.spawnTimer = 0; state.bubbles = []; state.particles = []; state.floats = [];
+  document.getElementById("startScreen").classList.add("hidden");
+  document.getElementById("endScreen").classList.add("hidden");
+  blip(660, 0.1);
+}
+
+function endGame(title) {
+  state.mode = "over";
+  if (state.score > state.best) {
+    state.best = state.score;
+    localStorage.setItem("bpf-best", String(state.best));
+  }
+  document.getElementById("endTitle").textContent = title;
+  document.getElementById("finalScore").textContent = "Score: " + state.score;
+  document.getElementById("bestLine").textContent =
+    "Best: " + state.best + (state.score >= state.best && state.score > 0 ? "  ★ NEW BEST!" : "");
+  document.getElementById("endScreen").classList.remove("hidden");
+}
+
+document.getElementById("startBtn").addEventListener("click", startGame);
+document.getElementById("againBtn").addEventListener("click", startGame);
+
+canvas.addEventListener("pointerdown", (e) => {
+  if (state.mode !== "playing") return;
+  const rect = canvas.getBoundingClientRect();
+  const x = e.clientX - rect.left, y = e.clientY - rect.top;
+  // pop the topmost bubble under the pointer (smallest = on top)
+  let hit = -1;
+  for (let i = state.bubbles.length - 1; i >= 0; i--) {
+    const b = state.bubbles[i];
+    const dx = x - b.x, dy = y - b.y;
+    if (dx * dx + dy * dy <= (b.r + 6) * (b.r + 6)) { hit = i; break; }
+  }
+  if (hit >= 0) popBubble(state.bubbles[hit], hit);
+});
+
+// ---- render helpers ----
+function drawBubble(b, t) {
+  const x = b.x + Math.sin(b.wobble + t * 0.001 * b.wobbleSpeed) * b.wobbleAmp;
+  b.drawX = x;
+  ctx.save();
+  ctx.shadowColor = b.color.glow; ctx.shadowBlur = 18;
+  ctx.beginPath(); ctx.arc(x, b.y, b.r, 0, Math.PI * 2);
+  ctx.fillStyle = b.color.fill; ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.lineWidth = 2.5; ctx.strokeStyle = b.color.edge; ctx.stroke();
+  // shine
+  ctx.beginPath(); ctx.arc(x - b.r * 0.35, b.y - b.r * 0.4, b.r * 0.28, 0, Math.PI * 2);
+  ctx.fillStyle = "rgba(255,255,255,0.75)"; ctx.fill();
+  if (b.kind === "gold") {
+    ctx.fillStyle = "#78350f"; ctx.font = "900 " + Math.round(b.r * 0.7) + "px sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText("★", x, b.y + 2);
+  } else if (b.kind === "doom") {
+    ctx.strokeStyle = "#e9d5ff"; ctx.lineWidth = 3;
+    for (let i = 0; i < 8; i++) {
+      const a = (Math.PI * 2 * i) / 8;
+      ctx.beginPath();
+      ctx.moveTo(x + Math.cos(a) * b.r * 0.55, b.y + Math.sin(a) * b.r * 0.55);
+      ctx.lineTo(x + Math.cos(a) * b.r * 1.08, b.y + Math.sin(a) * b.r * 1.08);
+      ctx.stroke();
+    }
+    ctx.fillStyle = "#f5f3ff"; ctx.font = "900 " + Math.round(b.r * 0.55) + "px sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText("✖", x, b.y + 1);
+  }
+  ctx.restore();
+}
+
+function drawBackground(t) {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#1e1b4b"); g.addColorStop(0.55, "#0b1030"); g.addColorStop(1, "#3b0764");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // slow drifting background dots
+  ctx.fillStyle = "rgba(255,255,255,0.10)";
+  for (let i = 0; i < 26; i++) {
+    const bx = ((i * 173.3) % W + Math.sin(t * 0.00012 + i) * 20 + W) % W;
+    const by = ((i * 271.7 + t * 0.008) % (H + 40)) - 20;
+    ctx.beginPath(); ctx.arc(bx, by, 2 + (i % 3), 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+function drawHUD() {
+  const pad = 18;
+  ctx.textBaseline = "top";
+  // score
+  ctx.fillStyle = "#fff"; ctx.font = "900 44px sans-serif"; ctx.textAlign = "left";
+  ctx.fillText("SCORE  " + state.score, pad, pad);
+  // combo
+  if (state.comboMult > 1) {
+    ctx.fillStyle = "#fde047"; ctx.font = "900 30px sans-serif";
+    ctx.fillText("COMBO ×" + state.comboMult + "  (" + state.combo + ")", pad, pad + 54);
+  }
+  // lives
+  ctx.textAlign = "right"; ctx.font = "40px sans-serif";
+  ctx.fillText("♥".repeat(Math.max(state.lives, 0)) + "♡".repeat(Math.max(START_LIVES - state.lives, 0)), W - pad, pad + 2);
+  // timer bar
+  const barW = W - pad * 2, barY = H - 34, frac = Math.max(state.timeLeft / GAME_SECONDS, 0);
+  ctx.fillStyle = "rgba(255,255,255,0.2)";
+  ctx.fillRect(pad, barY, barW, 16);
+  ctx.fillStyle = frac > 0.33 ? "#4ade80" : "#f87171";
+  ctx.fillRect(pad, barY, barW * frac, 16);
+  ctx.fillStyle = "#fff"; ctx.font = "800 22px sans-serif"; ctx.textAlign = "left";
+  ctx.fillText(Math.ceil(state.timeLeft) + "s", pad, barY - 30);
+}
+
+// ---- main loop ----
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  ctx.save();
+  if (state.shake > 0.5) {
+    ctx.translate((Math.random() - 0.5) * state.shake, (Math.random() - 0.5) * state.shake);
+    state.shake *= 0.88;
+  }
+  drawBackground(now);
+
+  if (state.mode === "playing") {
+    state.elapsed += dt;
+    state.timeLeft = GAME_SECONDS - state.elapsed;
+    state.spawnTimer -= dt;
+    if (state.spawnTimer <= 0) {
+      spawnBubble();
+      state.spawnTimer = Math.max(0.26, 0.50 - state.elapsed * 0.008) * (0.7 + Math.random() * 0.6);
+    }
+    for (let i = state.bubbles.length - 1; i >= 0; i--) {
+      const b = state.bubbles[i];
+      b.y -= b.vy * dt;
+      if (b.y < -b.r - 20) missBubble(b, i);
+    }
+    if (state.timeLeft <= 0) endGame("TIME'S UP!");
+  }
+
+  for (const b of state.bubbles) drawBubble(b, now);
+
+  for (let i = state.particles.length - 1; i >= 0; i--) {
+    const p = state.particles[i];
+    p.life -= dt;
+    if (p.life <= 0) { state.particles.splice(i, 1); continue; }
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 260 * dt;
+    ctx.globalAlpha = Math.max(p.life / p.max, 0);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  for (let i = state.floats.length - 1; i >= 0; i--) {
+    const f = state.floats[i];
+    f.life -= dt * 0.9; f.y -= 46 * dt;
+    if (f.life <= 0) { state.floats.splice(i, 1); continue; }
+    ctx.globalAlpha = Math.min(f.life * 1.4, 1);
+    ctx.fillStyle = f.color; ctx.font = "900 30px sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+
+  if (state.mode !== "menu") drawHUD();
+  ctx.restore();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// Exposed for automated play-testing / recording only.
+window.BPF = {
+  get state() { return state; },
+  start: startGame,
+};
+</script>
+</body>
+</html>
